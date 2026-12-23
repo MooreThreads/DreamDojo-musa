@@ -35,15 +35,33 @@ Extra Credits:
 """
 
 import torch
-import triton
-import triton.language as tl
-from einops import rearrange
-from flash_attn.flash_attn_interface import _flash_attn_backward, _flash_attn_varlen_backward
+
+# Triton/FlashAttention are optional: MUSA deployments intentionally do not
+# ship them, while CUDA users retain the original kernels when available.
+try:  # pragma: no cover - availability is deployment-specific
+    import triton
+    import triton.language as tl
+    _TRITON_AVAILABLE = True
+except ImportError:  # keep this module importable for the MUSA route
+    _TRITON_AVAILABLE = False
+    triton = None
+    tl = None
+
+
+def _jit(fn):
+    return triton.jit(fn) if _TRITON_AVAILABLE else fn
+
+
+def _autotune(configs, **kwargs):
+    return triton.autotune(configs, **kwargs) if _TRITON_AVAILABLE else (lambda fn: fn)
+
+
+_constexpr = tl.constexpr if _TRITON_AVAILABLE else object
 
 DEVICE = "cuda"
 
 
-@triton.jit
+@_jit
 def _attn_fwd_inner(
     acc,
     acc_A,
@@ -59,14 +77,14 @@ def _attn_fwd_inner(
     tV_block_ptr,  #
     start_m,
     sm_scale,  #
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,  #
-    STAGE: tl.constexpr,
-    offs_m: tl.constexpr,
-    offs_n: tl.constexpr,  #
-    SEQ_LEN_KV: tl.constexpr,
-    HEAD_DIM_V: tl.constexpr,
-    bf16_v: tl.constexpr,
+    BLOCK_M: _constexpr,
+    BLOCK_N: _constexpr,  #
+    STAGE: _constexpr,
+    offs_m: _constexpr,
+    offs_n: _constexpr,  #
+    SEQ_LEN_KV: _constexpr,
+    HEAD_DIM_V: _constexpr,
+    bf16_v: _constexpr,
 ):
     # range of values handled by this stage
     if STAGE == 1:
@@ -156,17 +174,21 @@ def _attn_fwd_inner(
 # We don't run auto-tuning every time to keep the tutorial fast. Keeping
 # the code below and commenting out the equivalent parameters is convenient for
 # re-tuning.
-configs = [
-    triton.Config({"BLOCK_M": BM, "BLOCK_N": BN}, num_stages=s, num_warps=w)
-    for BM in [64, 128]
-    for BN in [16, 32, 64]
-    for s in [3, 4, 7]
-    for w in [4, 8]
-]
+configs = (
+    [
+        triton.Config({"BLOCK_M": BM, "BLOCK_N": BN}, num_stages=s, num_warps=w)
+        for BM in [64, 128]
+        for BN in [16, 32, 64]
+        for s in [3, 4, 7]
+        for w in [4, 8]
+    ]
+    if _TRITON_AVAILABLE
+    else []
+)
 
 
-@triton.autotune(configs, key=["SEQ_LEN_Q", "SEQ_LEN_KV", "HEAD_DIM_QK", "HEAD_DIM_V"])
-@triton.jit
+@_autotune(configs, key=["SEQ_LEN_Q", "SEQ_LEN_KV", "HEAD_DIM_QK", "HEAD_DIM_V"])
+@_jit
 def _attn_fwd(
     Q,
     K,
@@ -198,11 +220,11 @@ def _attn_fwd(
     H,  #
     SEQ_LEN_Q,
     SEQ_LEN_KV,  #
-    HEAD_DIM_QK: tl.constexpr,
-    HEAD_DIM_V: tl.constexpr,  #
-    BLOCK_M: tl.constexpr,  #
-    BLOCK_N: tl.constexpr,  #
-    STAGE: tl.constexpr,  #
+    HEAD_DIM_QK: _constexpr,
+    HEAD_DIM_V: _constexpr,  #
+    BLOCK_M: _constexpr,  #
+    BLOCK_N: _constexpr,  #
+    STAGE: _constexpr,  #
 ):
     start_m = tl.program_id(0)
     off_hz = tl.program_id(1)
@@ -394,17 +416,14 @@ def generate_qkv(q, k, v):
     assert v.shape == (batch_size, nheads_k, seqlen_k, d)
 
     def unpad_fn(x):
-        return rearrange(x, "b h s d -> (b s) h d")
+        return x.permute(0, 2, 1, 3).reshape(batch_size * x.shape[2], x.shape[1], x.shape[3])
 
     def lse_unpad_fn(x):
-        return rearrange(x, "b h s -> (b s) h")
+        return x.permute(0, 2, 1).reshape(batch_size * x.shape[2], x.shape[1])
 
     def pad_fn(x):
-        return rearrange(x, "(b s) h d -> b h s d", b=batch_size)
-
-    # unpad_fn = lambda x: rearrange(x, "b h s d -> (b s) h d")
-    # lse_unpad_fn = lambda x: rearrange(x, "b h s -> (b s) h")
-    # pad_fn = lambda x: rearrange(x, "(b s) h d -> b h s d", b=batch_size)
+        sequence_length = x.shape[0] // batch_size
+        return x.reshape(batch_size, sequence_length, x.shape[1], x.shape[2]).permute(0, 2, 1, 3).contiguous()
 
     cu_seqlens_q = torch.arange(0, (batch_size + 1) * seqlen_q, step=seqlen_q, dtype=torch.int32, device=q.device)
     max_seqlen_q = seqlen_q
@@ -437,6 +456,8 @@ class _attention(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, tq, tk, tv, causal=False, sm_scale=None):
+        if not _TRITON_AVAILABLE:
+            raise RuntimeError("Triton is required for the CUDA attention path")
         is_grad = any(x.requires_grad for x in [q, k, v])
         # shape constraints
         assert q.shape[:-2] == k.shape[:-2] and k.shape[:-2] == v.shape[:-2]
@@ -513,6 +534,10 @@ class _attention(torch.autograd.Function):
         # flash_attn uses the shape (batch_size, seqlen, nheads, headdim)
         # torch.nn.functional.scaled_dot_product_attention and this implementation use (batch_size, nheads, seqlen, headdim)
         if q.shape[-2] == k.shape[-2]:
+            try:
+                from flash_attn.flash_attn_interface import _flash_attn_backward
+            except ImportError as exc:
+                raise RuntimeError("flash_attn is required for the CUDA backward path") from exc
             dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
             _flash_attn_backward(
                 dout.transpose(1, 2),
@@ -533,6 +558,10 @@ class _attention(torch.autograd.Function):
                 deterministic=False,
             )
         else:
+            try:
+                from flash_attn.flash_attn_interface import _flash_attn_varlen_backward
+            except ImportError as exc:
+                raise RuntimeError("flash_attn is required for the CUDA backward path") from exc
             unpad_fn, lse_unpad_fn, pad_fn, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k = generate_qkv(
                 q, k, v
             )
@@ -565,6 +594,65 @@ class _attention(torch.autograd.Function):
 
 
 attention = _attention.apply
+
+
+def _musa_attention(q, k, v, tq, tk, tv, causal=False, sm_scale=None):
+    """Device-resident Torch-MUSA attention and its JVP.
+
+    This intentionally uses only ATen operations so Torch-MUSA can dispatch
+    every tensor computation to the selected MUSA device.  The explicit JVP
+    keeps the public ``attention`` contract identical to the Triton path.
+    """
+    tensors = (q, k, v, tq, tk, tv)
+    if any(x.device.type != "musa" for x in tensors):
+        raise RuntimeError("MUSA attention requires all inputs on a MUSA device")
+    if len({x.device for x in tensors}) != 1:
+        raise RuntimeError("MUSA attention requires all inputs on one device")
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise AssertionError("q, k and v must be rank-4 tensors")
+    assert q.shape[:-2] == k.shape[:-2] and k.shape[:-2] == v.shape[:-2]
+    assert k.shape[-2] == v.shape[-2] and q.shape[-1] == k.shape[-1]
+    Z, H = q.shape[:-2]
+    seq_q, seq_kv = q.shape[-2], k.shape[-2]
+    head_dim_qk, head_dim_v = q.shape[-1], v.shape[-1]
+    assert head_dim_qk in {16, 32, 64, 128, 256}
+    assert head_dim_v in {16, 32, 64, 128, 256}
+    assert (seq_q == seq_kv) or (not causal), "Causal cross-attention is currently not supported."
+    assert tq.shape == q.shape and tk.shape == k.shape and tv.shape == v.shape
+    assert tq.stride() == q.stride() and tk.stride() == k.stride() and tv.stride() == v.stride()
+    if sm_scale is None:
+        sm_scale = head_dim_qk ** (-0.5)
+
+    # Float32 accumulation matches the independent host oracle for supported
+    # lower-precision inputs; all tensors remain on the original MUSA device.
+    qf, kf, vf = q.float(), k.float(), v.float()
+    tqf, tkf, tvf = tq.float(), tk.float(), tv.float()
+    scores = torch.matmul(qf, kf.transpose(-2, -1)) * sm_scale
+    if causal:
+        causal_mask = torch.triu(
+            torch.ones((seq_q, seq_kv), dtype=torch.bool, device=q.device), diagonal=1
+        )
+        scores = scores.masked_fill(causal_mask, float("-inf"))
+    probs = torch.softmax(scores, dim=-1)
+    out = torch.matmul(probs, vf)
+
+    dscores = (
+        torch.matmul(tqf, kf.transpose(-2, -1)) + torch.matmul(qf, tkf.transpose(-2, -1))
+    ) * sm_scale
+    if causal:
+        dscores = dscores.masked_fill(causal_mask, 0.0)
+    dprobs = probs * (dscores - (probs * dscores).sum(dim=-1, keepdim=True))
+    tout = torch.matmul(dprobs, vf) + torch.matmul(probs, tvf)
+    return out.to(dtype=q.dtype), tout.to(dtype=q.dtype)
+
+
+def attention(q, k, v, tq, tk, tv, causal=False, sm_scale=None):
+    """Public attention boundary with CUDA/Triton and MUSA dispatch."""
+    if q.device.type == "musa":
+        return _musa_attention(q, k, v, tq, tk, tv, causal=causal, sm_scale=sm_scale)
+    if not _TRITON_AVAILABLE:
+        raise RuntimeError("Triton is required for non-MUSA attention")
+    return _attention.apply(q, k, v, tq, tk, tv, causal, sm_scale)
 
 
 # def _test_fwd_bwd(Z, H, SEQ_LEN, HEAD_DIM, causal, dtype=torch.float16):
